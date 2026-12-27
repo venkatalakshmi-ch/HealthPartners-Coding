@@ -1,12 +1,11 @@
 import csv
-import io
 import json
 import logging
 import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.request import Request, urlopen
+import requests
 
 CATALOG_URL = (
     "https://data.cms.gov/provider-data/api/1/metastore/schemas/dataset/items"
@@ -38,13 +37,18 @@ def clean_headers(headers):
 
 
 def open_url(url):
-    request = Request(url, headers={"User-Agent": "CMS-Hospital-Pipeline/1.0"})
-    return urlopen(request, timeout=60)
+    response = requests.get(url, timeout=60, stream=True)
+    try:
+        response.raise_for_status()
+        return response
+    except Exception:
+        response.close()
+        raise
 
 
 def get_hospital_files(catalog_url):
     with open_url(catalog_url) as response:
-        datasets = json.load(response)
+      datasets = response.json()
 
     files = []
     for dataset in datasets:
@@ -71,23 +75,32 @@ def get_hospital_files(catalog_url):
 def download_csv(resource, output_dir):
     target = output_dir / f"{resource['id']}.csv"
     temp = target.with_suffix(".csv.part")
+    raw_file = target.with_suffix(".download")
     row_count = 0
 
     try:
+        # Download the source file in chunks.
         with open_url(resource["url"]) as response:
-            with io.TextIOWrapper(response, encoding="utf-8-sig", newline="") as source:
-                with temp.open("w", encoding="utf-8", newline="") as destination:
-                    reader = csv.reader(source)
-                    writer = csv.writer(destination)
-                    headers = next(reader, None)
-                    if not headers:
-                        raise ValueError("CSV header is missing")
+            with raw_file.open("wb") as file:
+                for chunk in response.iter_content(chunk_size=65536):
+                    if chunk:
+                        file.write(chunk)
 
-                    writer.writerow(clean_headers(headers))
-                    # Process rows as strings to preserve leading zeros and nulls.
-                    for row in reader:
-                        writer.writerow(row)
-                        row_count += 1
+        # Normalize headers and preserve original data values.
+        with raw_file.open("r", encoding="utf-8-sig", newline="") as source:
+            with temp.open("w", encoding="utf-8", newline="") as destination:
+                reader = csv.reader(source)
+                writer = csv.writer(destination)
+
+                headers = next(reader, None)
+                if not headers:
+                    raise ValueError("CSV header is missing")
+
+                writer.writerow(clean_headers(headers))
+
+                for row in reader:
+                    writer.writerow(row)
+                    row_count += 1
 
         temp.replace(target)
         return row_count
@@ -95,6 +108,9 @@ def download_csv(resource, output_dir):
     except Exception:
         temp.unlink(missing_ok=True)
         raise
+
+    finally:
+        raw_file.unlink(missing_ok=True)
 
 
 def save_metadata(metadata_path, metadata):
